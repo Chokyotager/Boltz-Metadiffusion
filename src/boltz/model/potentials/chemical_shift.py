@@ -39,6 +39,9 @@ CHESHIFT_SIGMA = {
 DEFAULT_CA_DSS_OFFSET = 0.0
 DEFAULT_CB_DSS_OFFSET = 0.0
 
+# Pre-proline CA correction (ppm) from reference CheShift-2
+PRE_PRO_CA_CORRECTION = -1.95
+
 # Supported nuclei
 SUPPORTED_NUCLEI = {'CA', 'CB'}
 
@@ -113,6 +116,10 @@ class ChemicalShiftPotential(Potential):
 
         self._loss_type = parameters.get('loss_type', 'chi')
 
+        # Replica-averaged restraint by default (ensemble=True computes loss on
+        # ensemble-averaged shifts <delta>_samples; ensemble=False is per-sample).
+        self._ensemble = bool(parameters.get('ensemble', True))
+
         # Reference offset handling
         self._auto_offset = parameters.get('auto_offset', True)
         self._ca_dss_offset = parameters.get('ca_dss_offset', DEFAULT_CA_DSS_OFFSET)
@@ -176,13 +183,30 @@ class ChemicalShiftPotential(Potential):
         n_residues = len(token_ids)
         self._atom_mapping_cache['n_residues'] = n_residues
 
-        # Store residue types
+        # Store chain IDs (asym_id) if available so dihedrals and pre-proline
+        # corrections do not cross chain boundaries
+        asym_id = feats.get('asym_id')
+        chain_ids = None
+        if asym_id is not None:
+            if hasattr(asym_id, 'tolist'):
+                chain_ids = asym_id.tolist()
+            elif hasattr(asym_id, 'cpu'):
+                chain_ids = asym_id.cpu().numpy().tolist()
+            else:
+                chain_ids = list(asym_id)
+            while isinstance(chain_ids, list) and len(chain_ids) == 1 and isinstance(chain_ids[0], list):
+                chain_ids = chain_ids[0]
+
+        # Store residue types and chain IDs
         for res_idx, tid in enumerate(token_ids):
             if 2 <= tid <= 21:  # Protein tokens
                 aa_type = const.tokens[tid]
             else:
                 aa_type = 'UNK'
             self._atom_mapping_cache[('res_type', res_idx)] = aa_type
+            self._atom_mapping_cache[('asym_id', res_idx)] = (
+                chain_ids[res_idx] if (chain_ids is not None and res_idx < len(chain_ids)) else 0
+            )
 
         # If we have atom_to_token and ref_atom_name_chars, use them to find atom indices
         if atom_to_token is not None and ref_atom_name_chars is not None:
@@ -243,7 +267,126 @@ class ChemicalShiftPotential(Potential):
         """Get amino acid type for a residue."""
         return self._atom_mapping_cache.get(('res_type', res_idx), 'UNK')
 
-    def _compute_shifts(
+    def _same_chain(self, res_a: int, res_b: int) -> bool:
+        """Check whether two residue indices belong to the same chain."""
+        return self._atom_mapping_cache.get(('asym_id', res_a), 0) == self._atom_mapping_cache.get(('asym_id', res_b), 0)
+
+    def _is_pre_proline(self, res_idx: int) -> bool:
+        """Return True if residue res_idx immediately precedes a proline on the same chain."""
+        n_res = self._atom_mapping_cache['n_residues']
+        return (
+            res_idx + 1 < n_res
+            and self._same_chain(res_idx, res_idx + 1)
+            and self._get_residue_type(res_idx + 1) == 'PRO'
+        )
+
+    def _build_vector_plan(self):
+        """Group residues with experimental data by amino-acid type and pre-compute atom index arrays
+        (vectorised evaluation, numerically identical to the per-residue loop)."""
+        n_res = self._atom_mapping_cache['n_residues']
+        wanted = set()
+        for nuc in self._exp_shifts:
+            wanted |= {r - 1 for r in self._exp_shifts[nuc]}
+        cg_names = {'ARG': 'CG', 'ASN': 'CG', 'ASP': 'CG', 'GLN': 'CG', 'GLU': 'CG', 'HIS': 'CG', 'ILE': 'CG1',
+                    'LEU': 'CG', 'LYS': 'CG', 'MET': 'CG', 'PHE': 'CG', 'PRO': 'CG', 'TRP': 'CG', 'TYR': 'CG',
+                    'VAL': 'CG1', 'SER': 'OG', 'THR': 'OG1', 'CYS': 'SG'}
+        cd_names = {'ARG': 'CD', 'ASN': 'OD1', 'ASP': 'OD1', 'GLN': 'CD', 'GLU': 'CD', 'HIS': 'ND1', 'ILE': 'CD1',
+                    'LEU': 'CD1', 'LYS': 'CD', 'MET': 'SD', 'PHE': 'CD1', 'TRP': 'CD1', 'TYR': 'CD1'}
+        groups = {}
+        pre_pro_indices = []
+        for i in sorted(wanted):
+            if i <= 0 or i >= n_res - 1:
+                continue  # phi or psi undefined -> zero (as in the loop version)
+            if not (self._same_chain(i - 1, i) and self._same_chain(i, i + 1)):
+                continue
+            g = self._get_atom_index
+            bb = [g(i - 1, 'C'), g(i, 'N'), g(i, 'CA'), g(i, 'C'), g(i + 1, 'N')]
+            if any(x is None for x in bb):
+                continue
+            aa = self._get_residue_type(i)
+            omega = None
+            chi1 = chi2 = None
+            if aa == 'PRO':
+                ca_prev = g(i - 1, 'CA')
+                if ca_prev is None:
+                    continue
+                omega = [ca_prev, g(i - 1, 'C'), g(i, 'N'), g(i, 'CA')]
+            elif aa not in ('ALA', 'GLY'):
+                cg = g(i, cg_names[aa]) if aa in cg_names else None
+                cb = g(i, 'CB')
+                if cg is not None and cb is not None:
+                    chi1 = [g(i, 'N'), g(i, 'CA'), cb, cg]
+                    if aa in cd_names and g(i, cd_names[aa]) is not None:
+                        chi2 = [g(i, 'CA'), cb, cg, g(i, cd_names[aa])]
+            if self._is_pre_proline(i):
+                pre_pro_indices.append(i)
+            key = (aa, omega is not None, chi1 is not None, chi2 is not None)
+            groups.setdefault(key, []).append((i, bb, omega, chi1, chi2))
+        plan = []
+        for (aa, has_omega, has1, has2), items in groups.items():
+            plan.append(dict(aa=aa, res=torch.tensor([x[0] for x in items]),
+                             bb=torch.tensor([x[1] for x in items]),
+                             omega=torch.tensor([x[2] for x in items]) if has_omega else None,
+                             chi1=torch.tensor([x[3] for x in items]) if has1 else None,
+                             chi2=torch.tensor([x[4] for x in items]) if has2 else None))
+        self._vector_plan = plan
+        self._pre_pro_indices = torch.tensor(pre_pro_indices, dtype=torch.long) if pre_pro_indices else None
+
+    def _compute_shifts(self, coords, feats):
+        import os as _os
+        if _os.environ.get("METADIFF_CS_LOOP", "0") == "1":
+            return self._compute_shifts_loop(coords, feats)
+        if self._atom_mapping_cache is None:
+            self._build_atom_mapping(feats)
+        if self._cheshift_predictor is None:
+            self._cheshift_predictor = DifferentiableCheShift()
+        if getattr(self, '_vector_plan', None) is None:
+            self._build_vector_plan()
+        n_res = self._atom_mapping_cache['n_residues']
+        mult = coords.shape[0]
+        out_ca = torch.zeros(mult, n_res, device=coords.device, dtype=coords.dtype)
+        out_cb = torch.zeros(mult, n_res, device=coords.device, dtype=coords.dtype)
+        for grp in self._vector_plan:
+            bb = grp['bb'].to(coords.device)
+            X = coords[:, bb]  # [mult, n, 5, 3]
+            phi = compute_dihedral_torch(X[:, :, 0], X[:, :, 1], X[:, :, 2], X[:, :, 3])
+            psi = compute_dihedral_torch(X[:, :, 1], X[:, :, 2], X[:, :, 3], X[:, :, 4])
+            omega = chi1 = chi2 = None
+            if grp['omega'] is not None:
+                OM = coords[:, grp['omega'].to(coords.device)]
+                omega = compute_dihedral_torch(OM[:, :, 0], OM[:, :, 1], OM[:, :, 2], OM[:, :, 3])
+            if grp['chi1'] is not None:
+                C1 = coords[:, grp['chi1'].to(coords.device)]
+                chi1 = compute_dihedral_torch(C1[:, :, 0], C1[:, :, 1], C1[:, :, 2], C1[:, :, 3])
+            if grp['chi2'] is not None:
+                C2 = coords[:, grp['chi2'].to(coords.device)]
+                chi2 = compute_dihedral_torch(C2[:, :, 0], C2[:, :, 1], C2[:, :, 2], C2[:, :, 3])
+            ca, cb = self._cheshift_predictor.predict_shifts_torch(
+                grp['aa'], phi, psi, chi1, chi2=chi2, omega=omega
+            )
+            idx = grp['res'].to(coords.device)
+            ca = torch.nan_to_num(ca.expand(mult, len(idx)) if ca.dim() == 0 else ca, nan=0.0)
+            cb = torch.nan_to_num(cb.expand(mult, len(idx)) if cb.dim() == 0 else cb, nan=0.0)
+            out_ca = out_ca.index_put((torch.arange(mult, device=coords.device)[:, None], idx[None, :]), ca)
+            out_cb = out_cb.index_put((torch.arange(mult, device=coords.device)[:, None], idx[None, :]), cb)
+        # Apply CheShift-2 pre-proline CA correction (-1.95 ppm) on valid predictions
+        if self._pre_pro_indices is not None and len(self._pre_pro_indices) > 0:
+            pp_idx = self._pre_pro_indices.to(coords.device)
+            pp_mask = torch.zeros(n_res, dtype=torch.bool, device=coords.device)
+            pp_mask[pp_idx] = True
+            out_ca = torch.where(pp_mask[None, :] & (out_ca > 0), out_ca + PRE_PRO_CA_CORRECTION, out_ca)
+        shifts = {}
+        for nucleus in self._exp_shifts.keys():
+            exp = self._exp_shifts[nucleus]
+            m = torch.zeros(n_res, dtype=torch.bool, device=coords.device)
+            for r in exp:
+                if 1 <= r <= n_res:
+                    m[r - 1] = True
+            src = out_ca if nucleus == 'CA' else out_cb
+            shifts[nucleus] = src * m.to(src.dtype)
+        return shifts
+
+    def _compute_shifts_loop(
         self,
         coords: torch.Tensor,
         feats: Dict[str, Any],
@@ -320,9 +463,10 @@ class ChemicalShiftPotential(Potential):
         # Compute backbone dihedrals (phi, psi)
         phi = None
         psi = None
+        omega = None
 
         # Compute phi: C(i-1) - N(i) - CA(i) - C(i)
-        if res_idx > 0:
+        if res_idx > 0 and self._same_chain(res_idx - 1, res_idx):
             c_prev = self._get_atom_index(res_idx - 1, 'C')
             n_curr = self._get_atom_index(res_idx, 'N')
             ca_curr = self._get_atom_index(res_idx, 'CA')
@@ -335,9 +479,18 @@ class ChemicalShiftPotential(Potential):
                     coords[:, ca_curr, :],
                     coords[:, c_curr, :],
                 )
+            if aa_type == 'PRO':
+                ca_prev = self._get_atom_index(res_idx - 1, 'CA')
+                if all(idx is not None for idx in [ca_prev, c_prev, n_curr, ca_curr]):
+                    omega = compute_dihedral_torch(
+                        coords[:, ca_prev, :],
+                        coords[:, c_prev, :],
+                        coords[:, n_curr, :],
+                        coords[:, ca_curr, :],
+                    )
 
         # Compute psi: N(i) - CA(i) - C(i) - N(i+1)
-        if res_idx < n_residues - 1:
+        if res_idx < n_residues - 1 and self._same_chain(res_idx, res_idx + 1):
             n_curr = self._get_atom_index(res_idx, 'N')
             ca_curr = self._get_atom_index(res_idx, 'CA')
             c_curr = self._get_atom_index(res_idx, 'C')
@@ -352,14 +505,14 @@ class ChemicalShiftPotential(Potential):
                 )
 
         # If we can't compute dihedrals, return zero (will not contribute)
-        if phi is None or psi is None:
+        if phi is None or psi is None or (aa_type == 'PRO' and omega is None):
             return torch.zeros(mult, device=device, dtype=dtype)
 
         # Compute chi1 for residues with rotamers
         chi1 = None
         chi2 = None
         cg_atom = None
-        if aa_type not in ('ALA', 'GLY'):
+        if aa_type not in ('ALA', 'GLY', 'PRO'):
             n_curr = self._get_atom_index(res_idx, 'N')
             ca_curr = self._get_atom_index(res_idx, 'CA')
             cb_curr = self._get_atom_index(res_idx, 'CB')
@@ -407,10 +560,14 @@ class ChemicalShiftPotential(Potential):
                         coords[:, cd_atom, :],
                     )
 
-        # Use CheShift predictor with actual chi2 (or None for residues without chi2)
+        # Use CheShift predictor with actual chi2/omega (or None when not applicable)
         ca_shift, cb_shift = self._cheshift_predictor.predict_shifts_torch(
-            aa_type, phi, psi, chi1, chi2=chi2
+            aa_type, phi, psi, chi1, chi2=chi2, omega=omega
         )
+        ca_shift = torch.nan_to_num(ca_shift.expand(mult) if ca_shift.dim() == 0 else ca_shift, nan=0.0)
+        cb_shift = torch.nan_to_num(cb_shift.expand(mult) if cb_shift.dim() == 0 else cb_shift, nan=0.0)
+        if self._is_pre_proline(res_idx):
+            ca_shift = torch.where(ca_shift > 0, ca_shift + PRE_PRO_CA_CORRECTION, ca_shift)
 
         # Return raw DFT values - offset is applied in compute_function
         # This allows auto_offset to estimate offset from all data points
@@ -500,11 +657,15 @@ class ChemicalShiftPotential(Potential):
                     shift_exp[res_id - 1] = shift_val
                     mask[res_id - 1] = True
 
+            # Exclude residues with missing/invalid predictions (encoded as 0.0, e.g. termini or CYS)
+            mask = mask & (shift_calc > 0).all(dim=0)
             if not mask.any():
                 continue
 
             # Get masked values
             calc_masked = shift_calc[:, mask]  # [mult, n_masked]
+            if self._ensemble:
+                calc_masked = calc_masked.mean(dim=0, keepdim=True)  # [1, n_masked]
             exp_masked = shift_exp[mask].unsqueeze(0)  # [1, n_masked]
 
             # Apply reference offset
@@ -700,12 +861,13 @@ class ChemicalShiftPotential(Potential):
             # Backprop
             gradient = torch.autograd.grad(loss, coords_grad, create_graph=False)[0]
 
-        # Normalize gradient to have unit max norm per sample (like CV functions)
-        # This prevents gradient explosion and makes strength parameter meaningful
+        # Normalize gradient by the largest per-atom norm across the batch (batch-global,
+        # matching CV functions) so that strength sets the max per-atom displacement in Å.
         grad_norms = gradient.norm(dim=-1, keepdim=True)  # [mult, n_atoms, 1]
         max_norm = grad_norms.max()
-        if max_norm > 0:
-            gradient = gradient / max_norm  # Now max gradient magnitude is 1.0
+        from boltz.model.potentials.collective_variables import _cv_normalize
+        if max_norm > 0 and _cv_normalize():
+            gradient = gradient / max_norm  # Now max per-atom norm across the batch is 1.0
 
         # Apply gradient scaler if present
         if self.gradient_scaler is not None:

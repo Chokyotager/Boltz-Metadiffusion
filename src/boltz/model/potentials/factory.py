@@ -1686,7 +1686,8 @@ def create_chemical_shift_potential(
         parameters={
             'exp_shifts': exp_shifts,
             'loss_type': config.loss_type,
-            'k': config.strength,
+            'guidance_weight': config.strength,
+            'k': 1.0,
             'guidance_interval': config.guidance_interval,
             'warmup': config.warmup,
             'cutoff': config.cutoff,
@@ -1694,6 +1695,7 @@ def create_chemical_shift_potential(
             'auto_offset': config.auto_offset,
             'ca_dss_offset': config.ca_dss_offset,
             'cb_dss_offset': config.cb_dss_offset,
+            'ensemble': config.ensemble,
         }
     )
 

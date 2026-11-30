@@ -9,7 +9,7 @@ metadiffusion:
   - saxs:
       pr_file: SASDJ64.out
       loss_type: cramer
-      strength: 32.0
+      strength: 1.0  # Scales max per-atom step in Å (1.0 matches the original preprint step)
       bins: 32
       warmup: 0.0
       cutoff: 0.8
@@ -21,7 +21,8 @@ metadiffusion:
       loss_type: ccc
       warmup: 0.0
       cutoff: 0.8
-      auto_offset: false
+      auto_offset: true
+      ensemble: true
 
   - opt:
       collective_variable: pair_rmsd

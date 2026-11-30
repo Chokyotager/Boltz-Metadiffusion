@@ -3,6 +3,7 @@ import os
 import pickle
 import platform
 import shutil
+import sys
 import tarfile
 import urllib.request
 import warnings
@@ -158,11 +159,11 @@ class BoltzSteeringParams:
     physical_guidance_update: bool = False
     contact_guidance_update: bool = True
     num_gd_steps: int = 1
-    # Guidance mode: "combine" (default), "post", or "pre"
-    # - combine: compute both pre and post gradients, add displacement vectors, apply to x_0
+    # Guidance mode: "post" (default), "combine", or "pre"
     # - post: apply guidance to x_0 prediction after denoising only
+    # - combine: compute both pre and post gradients, add displacement vectors, apply to x_0
     # - pre: apply guidance to noisy coords before denoising only
-    guidance_mode: str = "combine"
+    guidance_mode: str = "post"
 
     # SAXS P(r) fitting parameters - multiple entries supported
     # Each entry is a dict with: pr_file, loss_type, strength, etc.
@@ -229,7 +230,7 @@ VALID_CVS = {
     # Angle/Dihedral
     "angle", "dihedral", "angle_enhanced", "dihedral_enhanced",
     # RMSD/Fluctuation
-    "rmsd", "pair_rmsd", "pair_rmsd_norm_rg", "pair_rmsd_grouped", "rmsf",
+    "rmsd", "pair_rmsd", "pair_rmsd_norm_rg", "pair_rmsd_grouped", "rmsf", "pca_projection",
     # Contacts
     "native_contacts", "coordination", "hbond_count", "salt_bridges",
     "contact_order", "local_contacts", "sasa",
@@ -463,6 +464,7 @@ def apply_metadiffusion_to_steering_args(
             "sasa_method": steer.get("sasa_method", "lcpo"),
             "rmsd_groups": steer.get("rmsd_groups"),
             "selection": steer.get("selection", "all"),
+            "pca_file": steer.get("pca_file"),
         })
 
     # Apply explore configs (hills/repulsion)
@@ -532,6 +534,7 @@ def apply_metadiffusion_to_steering_args(
             "region4": explore.get("region4"),
             "groups": explore.get("groups"),
             "rmsd_groups": explore.get("rmsd_groups"),
+            "pca_file": explore.get("pca_file"),
         })
 
     # Apply opt configs (CV optimization - minimize or maximize)
@@ -646,6 +649,10 @@ def apply_metadiffusion_to_steering_args(
             "warmup": float(cs.get("warmup", 0.0)),
             "cutoff": float(cs.get("cutoff", 0.9)),
             "bias_clip": cs.get("bias_clip"),
+            "auto_offset": bool(cs.get("auto_offset", True)),
+            "ca_dss_offset": float(cs.get("ca_dss_offset", 0.0)),
+            "cb_dss_offset": float(cs.get("cb_dss_offset", 0.0)),
+            "ensemble": bool(cs.get("ensemble", True)),
         })
 
     # Parse denoise_clip (top-level metadiffusion parameter)
@@ -2083,6 +2090,14 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             datamodule=data_module,
             return_predictions=False,
         )
+
+        if pred_writer.failed > 0 and os.environ.get("METADIFF_SKIP_FAILED", "0") != "1":
+            click.echo(
+                f"ERROR: {pred_writer.failed} record(s) failed or were skipped "
+                f"(e.g. GPU out of memory).",
+                err=True,
+            )
+            sys.exit(1)
 
     # Check if affinity predictions are needed
     if any(r.affinity for r in manifest.records):

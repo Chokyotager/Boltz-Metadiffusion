@@ -277,14 +277,14 @@ Matches experimental small-angle X-ray scattering P(r) profiles.
 
 **Uniform Resampling:**
 
-GNOM output files have variable bin counts (50-200+) depending on the experiment. For Cramer/W1/W2 losses, gradient can vanish with too many bins. Use `bins` to resample P(r) to a uniform grid:
+GNOM output files have variable bin counts (50-200+) depending on the experiment. For Cramer/W1/W2 losses, gradient can vanish with too many bins. Use `bins` to resample P(r) to a uniform grid. After batch-global max-normalisation of the gradient, `strength` sets the maximum per-atom displacement (in Å) per evaluation:
 
 ```yaml
 - saxs:
     pr_file: experimental.out
     loss_type: cramer
-    bins: 64                          # Resample to 64 uniform bins
-    strength: 32
+    bins: 32                          # Resample to 32 uniform bins
+    strength: 1.0                     # Max per-atom displacement in Å
 ```
 
 **Supported loss types:**
@@ -305,7 +305,7 @@ metadiffusion:
   - saxs:
       pr_file: experimental.out
       loss_type: cramer
-      strength: 32
+      strength: 1.0
 
   # Rg penalty for correct overall size
   - saxs:
@@ -317,7 +317,7 @@ metadiffusion:
 
 ### Chemical Shift
 
-Matches experimental NMR chemical shift data for CA and CB nuclei using the CheShift-2 algorithm. CheShift-2 predicts chemical shifts from backbone and sidechain torsion angles (phi, psi, chi1) with chi2 averaging for residues with rotamers.
+Matches experimental NMR chemical shift data for CA and CB nuclei using the CheShift-2 algorithm (including proline ω/ψ lookup and the −1.95 ppm pre-proline Cα correction). CheShift-2 predicts chemical shifts from backbone and sidechain torsion angles (phi, psi, chi1, chi2; omega and psi for proline).
 
 > **Important:** Only CA and CB chemical shifts are supported. Attempts to use unsupported nuclei will raise `NotImplementedError`.
 
@@ -325,8 +325,12 @@ Matches experimental NMR chemical shift data for CA and CB nuclei using the CheS
 - chemical_shift:
     ca_shifts: <path>                 # Path to CA shift file (PLUMED format)
     cb_shifts: <path>                 # Path to CB shift file (PLUMED format)
-    strength: <float>                 # Force constant (default: 1.0)
-    loss_type: <string>               # "chi_ccc" or "mse" (default: "chi")
+    strength: <float>                 # Force constant / max per-atom step in Å (default: 1.0)
+    loss_type: <string>               # "chi", "mse", "corr", "ccc", or "chi_ccc" (default: "chi")
+    ensemble: <bool>                  # Replica-averaged shifts (default: true; false = per-structure)
+    auto_offset: <bool>               # Estimate DFT->DSS mean offset automatically (default: true)
+    ca_dss_offset: <float>            # Fixed CA offset (ppm), used when auto_offset: false
+    cb_dss_offset: <float>            # Fixed CB offset (ppm), used when auto_offset: false
     guidance_interval: <int>          # Apply every N steps (default: 1)
     warmup: <float>                   # Start steering after this fraction (default: 0.0)
     cutoff: <float>                   # Stop steering after this fraction (default: 0.9)
@@ -448,7 +452,7 @@ Controls when and how guidance gradients are computed and applied during the dif
 
 ```yaml
 metadiffusion:
-  - guidance_mode: combine  # Default: compute both pre and post, add them
+  - guidance_mode: post     # Default: evaluate guidance on the denoised estimate x₀
   - steer:
       collective_variable: rg
       target: 25.0
@@ -461,6 +465,10 @@ metadiffusion:
 
 | Mode | Description |
 |------|-------------|
-| `combine` | **(default)** Compute gradients on both noisy and denoised coordinates, add displacement vectors, apply to x₀ |
-| `post` | Compute gradient on denoised x₀ only, apply to x₀ |
+| `post` | **(default)** Compute gradient on denoised x₀ only, apply to x₀ |
+| `combine` | Compute gradients on both noisy latent and denoised x₀, add displacement vectors, apply to x₀ |
 | `pre` | Compute gradient on noisy coordinates only, apply before model |
+
+### Gradient normalisation
+
+By default, CV, SAXS, and chemical-shift gradients are divided by their **largest per-atom norm across the batch** (batch-global max-normalisation) before applying the energy derivative / `strength` scale factor. As a result, `strength` has a direct geometric meaning in Å (maximum per-atom displacement of the denoised estimate per evaluation for optimisation, SAXS, and chemical shifts). Note that because normalisation is batch-global, all samples in a batch share the same normalisation denominator. You can override this for ablations with `METADIFF_GRAD_NORM=none` (raw analytical gradients) or `METADIFF_GRAD_NORM=sigma` (σ-scaled score guidance).

@@ -67,6 +67,7 @@ class CheShiftDatabase:
         psi: float,
         chi1: float = 0.0,
         chi2: float = 0.0,
+        omega: float = 180.0,
     ) -> Tuple[float, float]:
         """Predict CA and CB shifts for given torsion angles.
 
@@ -74,8 +75,9 @@ class CheShiftDatabase:
             aa_type: Three-letter amino acid code
             phi: Phi angle in degrees [-180, 180]
             psi: Psi angle in degrees [-180, 180]
-            chi1: Chi1 angle in degrees [-180, 180] (ignored for ALA/GLY)
+            chi1: Chi1 angle in degrees [-180, 180] (ignored for ALA/GLY/PRO)
             chi2: Chi2 angle in degrees [-180, 180] (used for most residues)
+            omega: Preceding peptide-bond omega angle in degrees [-180, 180] (used for PRO)
 
         Returns:
             Tuple of (CA_shift, CB_shift) in ppm
@@ -86,6 +88,17 @@ class CheShiftDatabase:
             return np.nan, np.nan
 
         db = self.data[aa_type]
+
+        if aa_type == 'PRO':
+            # PRO lookup table is indexed by (omega in {0, 180}, psi in [-180, 180])
+            nearest_omega = 180.0 if abs(omega) >= 90.0 else 0.0
+            rows = db[db[:, 0] == nearest_omega]
+            if len(rows) == 0:
+                return np.nan, np.nan
+            pts = rows[:, 1]
+            ca = griddata(pts, rows[:, 4], (psi,), method='linear')
+            cb = griddata(pts, rows[:, 5], (psi,), method='linear')
+            return float(ca), float(cb)
 
         # Round angles to nearest 10 degrees for grid point lookup
         phi_round = int(round(phi / 10) * 10)
@@ -239,16 +252,15 @@ def get_cheshift_db(db_path: Optional[Path] = None) -> CheShiftDatabase:
     
     if _CHESHIFT_DB is None:
         if db_path is None:
-            # Try default paths
+            # Prefer the database bundled with the package
             candidates = [
-                Path('/data/b/cheshift/cheshift'),
                 Path(__file__).parent.parent / 'cheshift',
             ]
             for candidate in candidates:
                 if (candidate / 'CS_DB').exists():
                     db_path = candidate
                     break
-            
+
             if db_path is None:
                 raise RuntimeError("Could not find CheShift database")
         
@@ -281,7 +293,27 @@ class DifferentiableCheShift:
             # For ALA and GLY: 2D grid (phi, psi) -> (CA, CB)
             # For others: 3D grid (phi, psi, chi1) -> (CA, CB)
 
-            if aa in NO_CHI1_AA:
+            if aa == 'PRO':
+                # PRO table is indexed by omega in {0 (cis), 180 (trans)} and psi in [-180, 180] (step 10)
+                n_psi = 37
+                ca_grid = torch.zeros(2, n_psi, dtype=torch.float32)
+                cb_grid = torch.zeros(2, n_psi, dtype=torch.float32)
+
+                for row in data:
+                    omega_val, psi_val = row[0], row[1]
+                    ca_val, cb_val = row[4], row[5]
+                    omega_idx = 1 if abs(omega_val) >= 90.0 else 0
+                    psi_idx = int((psi_val + 180) / 10) % 37
+                    ca_grid[omega_idx, psi_idx] = ca_val
+                    cb_grid[omega_idx, psi_idx] = cb_val
+
+                self.grids[aa] = {
+                    'ca': ca_grid,
+                    'cb': cb_grid,
+                    'has_chi1': False,
+                    'is_pro': True,
+                }
+            elif aa in NO_CHI1_AA:
                 # Build 2D grid: phi from -180 to 180 (step 10), psi from -180 to 180 (step 10)
                 # Grid is 37 x 37
                 n_phi = 37
@@ -348,6 +380,7 @@ class DifferentiableCheShift:
         psi: torch.Tensor,
         chi1: Optional[torch.Tensor] = None,
         chi2: Optional[torch.Tensor] = None,
+        omega: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Predict CA and CB shifts using differentiable interpolation.
 
@@ -357,17 +390,27 @@ class DifferentiableCheShift:
             psi: Psi angle(s) in degrees [-180, 180]
             chi1: Chi1 angle(s) in degrees (optional, required for most residues)
             chi2: Chi2 angle(s) in degrees (optional, selects nearest rotamer)
+            omega: Preceding peptide-bond omega angle(s) in degrees [-180, 180]
+                (used for PRO; defaults to 180 deg trans if omitted)
 
         Returns:
             Tuple of (CA_shift, CB_shift) tensors
         """
         if aa_type not in self.grids:
-            nan = torch.tensor(float('nan'), device=phi.device, dtype=phi.dtype)
+            nan = torch.tensor(float('nan'), device=psi.device, dtype=psi.dtype)
             return nan, nan
 
         grid_data = self.grids[aa_type]
 
-        if not grid_data['has_chi1']:
+        if grid_data.get('is_pro', False):
+            if omega is None:
+                omega = torch.full_like(psi, 180.0)
+            return self._interp_pro(
+                omega, psi,
+                grid_data['ca'].to(psi.device),
+                grid_data['cb'].to(psi.device),
+            )
+        elif not grid_data['has_chi1']:
             # Use differentiable triangular interpolation (matches scipy griddata)
             return self._triangular_interp(
                 phi, psi,
@@ -387,6 +430,37 @@ class DifferentiableCheShift:
 
     # Sentinel value threshold - values >= this are invalid
     SENTINEL = 900.0
+
+    def _interp_pro(
+        self,
+        omega: torch.Tensor,
+        psi: torch.Tensor,
+        ca_grid: torch.Tensor,
+        cb_grid: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Differentiable 1D linear interpolation for PRO indexed by (omega in {0, 180}, psi)."""
+        # Reference CheShift-2: omega <= -90 maps to 180; nearest of {0, 180} is equivalent to |omega| >= 90
+        omega_idx = (torch.abs(omega) >= 90.0).long()
+
+        # Normalize psi to grid coordinates [0, 36]
+        psi_norm = (psi + 180.0) / 10.0
+        psi_idx = psi_norm.floor().long()
+        s = psi_norm - psi_idx.float()
+
+        psi_idx0 = psi_idx % 37
+        psi_idx1 = (psi_idx + 1) % 37
+
+        ca_0 = ca_grid[omega_idx, psi_idx0]
+        ca_1 = ca_grid[omega_idx, psi_idx1]
+        cb_0 = cb_grid[omega_idx, psi_idx0]
+        cb_1 = cb_grid[omega_idx, psi_idx1]
+
+        ca_valid = (ca_0 > 0) & (ca_0 < self.SENTINEL) & (ca_1 > 0) & (ca_1 < self.SENTINEL)
+        cb_valid = (cb_0 > 0) & (cb_0 < self.SENTINEL) & (cb_1 > 0) & (cb_1 < self.SENTINEL)
+
+        ca_shift = ((1.0 - s) * ca_0 + s * ca_1) * ca_valid.float()
+        cb_shift = ((1.0 - s) * cb_0 + s * cb_1) * cb_valid.float()
+        return ca_shift, cb_shift
 
     def _triangular_interp(
         self,

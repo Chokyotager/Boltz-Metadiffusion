@@ -403,6 +403,16 @@ class AtomDiffusion(Module):
         token_repr = None
         atom_coords_denoised = None
 
+        # Optional per-step diagnostics and gradient-normalisation mode (opt-in via env vars)
+        import os as _os
+        _grad_norm_mode = _os.environ.get("METADIFF_GRAD_NORM", "max")
+        _diag_path = _os.environ.get("METADIFF_LOG")
+        _diag = [] if _diag_path else None
+
+        def _norm_stats(t):
+            n = t.detach().float().norm(dim=-1)  # [mult, atoms]
+            return float(n.max()), float(n.mean())
+
         # Initialize comprehensive CV tracking for ALL potentials
         # This tracks CV values at each step for any potential
         cv_histories = {}  # {potential_name: [{'step': int, 'cv_values': [...]}, ...]}
@@ -458,10 +468,10 @@ class AtomDiffusion(Module):
             atom_coords_noisy = atom_coords + eps
 
             # === GUIDANCE MODE ===
-            # - "combine" (default): compute both pre and post gradients, add displacement vectors, apply to x_0
-            # - "post": apply guidance to x_0 prediction after denoising only
+            # - "post" (default): apply guidance to x_0 prediction after denoising only
+            # - "combine": compute both pre and post gradients, add displacement vectors, apply to x_0
             # - "pre": apply guidance to noisy coords before denoising only
-            guidance_mode = steering_args.get("guidance_mode", "combine")
+            guidance_mode = steering_args.get("guidance_mode", "post")
             # Get max cutoff from all configured potentials (respects per-potential cutoff settings)
             relaxation_cutoff = get_max_cutoff_from_steering_args(steering_args, default_cutoff=0.75)
 
@@ -501,6 +511,9 @@ class AtomDiffusion(Module):
                                 network_condition_kwargs["feats"],
                                 parameters,
                             )
+                            if _grad_norm_mode == "sigma":
+                                # score-space guidance with constant weight: dx0 = -k (sigma/sigma_data)^2 grad E
+                                pot_gradient = pot_gradient * (t_hat / self.sigma_data) ** 2
 
                             # Track minimum bias_tempering across potentials
                             pot_bias_tempering = parameters.get("bias_tempering")
@@ -525,6 +538,8 @@ class AtomDiffusion(Module):
                         torch.ones_like(max_norms)
                     )
                     pre_guidance_update = pre_guidance_update * scale.unsqueeze(-1)
+
+                _pre_stats = _norm_stats(pre_guidance_update) if _diag is not None else None
 
                 # For "pre" mode only: apply to noisy coords before denoising
                 if guidance_mode == "pre":
@@ -651,6 +666,8 @@ class AtomDiffusion(Module):
                                     network_condition_kwargs["feats"],
                                     parameters,
                                 )
+                                if _grad_norm_mode == "sigma":
+                                    pot_gradient = pot_gradient * (t_hat / self.sigma_data) ** 2
 
                                 # Track minimum bias_tempering across potentials
                                 pot_bias_tempering = parameters.get("bias_tempering")
@@ -676,6 +693,8 @@ class AtomDiffusion(Module):
                         )
                         guidance_update = guidance_update * scale.unsqueeze(-1)
 
+                    _post_stats = _norm_stats(guidance_update) if _diag is not None else None
+
                     # For "combine" mode: add pre_guidance_update to the displacement
                     if guidance_mode == "combine" and pre_guidance_update is not None:
                         guidance_update = guidance_update + pre_guidance_update
@@ -697,6 +716,8 @@ class AtomDiffusion(Module):
                             )
                             guidance_update = guidance_update * scale.unsqueeze(-1)
 
+                    if _diag is not None:
+                        _total_stats = _norm_stats(guidance_update)
                     atom_coords_denoised += guidance_update
 
                     # Track CV values and deposit metadynamics hills after gradient descent
@@ -817,6 +838,24 @@ class AtomDiffusion(Module):
 
             denoised_over_sigma = (atom_coords_noisy - atom_coords_denoised) / t_hat
             update = step_scale * (sigma_t - t_hat) * denoised_over_sigma
+
+            if _diag is not None:
+                _rec = {
+                    "step": step_idx, "sigma_tm": sigma_tm, "t_hat": t_hat, "sigma_t": sigma_t,
+                    "progress": 1.0 - steering_t,
+                    # factor mapping a displacement of x0_hat onto x_t: x_t = x_noisy + f (x0_hat - x_noisy)
+                    "x0_to_xt_factor": step_scale * (t_hat - sigma_t) / t_hat,
+                    "noise_injected": _norm_stats(eps),
+                    "update_total": _norm_stats(update),
+                    "guidance_enabled": bool(guidance_enabled),
+                }
+                if guidance_enabled:
+                    if pre_guidance_update is not None and "_pre_stats" in dir():
+                        _rec["pre_guidance"] = _pre_stats
+                    if guidance_mode in ("post", "combine"):
+                        _rec["post_guidance"] = _post_stats
+                        _rec["combined_guidance_x0"] = _total_stats
+                _diag.append(_rec)
 
             # Apply denoising tempering if configured
             # Limits max per-atom displacement while preserving relative magnitudes
@@ -1027,6 +1066,21 @@ class AtomDiffusion(Module):
                 except Exception as e:
                     import warnings
                     warnings.warn(f"Failed to compute chemical shift results: {e}")
+
+        if _diag is not None:
+            import json as _json
+            try:
+                _existing = []
+                if _os.path.exists(_diag_path):
+                    with open(_diag_path) as _f:
+                        _existing = _json.load(_f)
+                _existing.append({"grad_norm_mode": _grad_norm_mode,
+                                  "guidance_mode": steering_args.get("guidance_mode", "post"),
+                                  "steps": _diag})
+                with open(_diag_path, "w") as _f:
+                    _json.dump(_existing, _f)
+            except Exception as _e:  # noqa: BLE001
+                print(f"[METADIFF_LOG] failed to write diagnostics: {_e}")
 
         result = dict(sample_atom_coords=atom_coords, diff_token_repr=token_repr)
         if saxs_pr_results is not None:

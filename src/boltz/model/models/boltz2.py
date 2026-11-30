@@ -1,3 +1,4 @@
+import os
 import gc
 from typing import Any, Optional
 
@@ -1160,6 +1161,17 @@ class Boltz2(LightningModule):
         except RuntimeError as e:  # catch out of memory exceptions
             if "out of memory" in str(e):
                 print("| WARNING: ran out of memory, skipping batch")
+                torch.cuda.empty_cache()
+                gc.collect()
+                return {"exception": True}
+            elif os.environ.get("METADIFF_SKIP_FAILED", "0") == "1":
+                # Opt-in: record numerical failures (e.g. diverged guidance) and continue batch
+                print(f"| WARNING: record failed ({type(e).__name__}: {str(e)[:200]}), skipping")
+                try:
+                    with open(os.environ.get("METADIFF_FAIL_LOG", "failed_records.txt"), "a") as _f:
+                        _f.write(f"{batch['record'][0].id}\t{type(e).__name__}\n")
+                except Exception:
+                    pass
                 torch.cuda.empty_cache()
                 gc.collect()
                 return {"exception": True}

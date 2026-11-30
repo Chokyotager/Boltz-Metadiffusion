@@ -2341,26 +2341,31 @@ class SAXSPrPotential(Potential):
         # pr_ensemble: [N_bins]
         # grad_pr: [multiplicity, N_atoms, N_bins, 3]
 
-        # Compute energy and derivative w.r.t. P(r)
+        # Compute loss derivative w.r.t. P(r) at unit weight; strength k is applied
+        # after batch-global max-normalisation so k directly scales the step (in Å).
         pr_exp, r_grid, k, loss_type = args
-        energy, dEnergy_dPr = self.compute_function(
-            pr_ensemble, pr_exp, r_grid, k, compute_derivative=True, loss_type=loss_type
+        energy, dLoss_dPr = self.compute_function(
+            pr_ensemble, pr_exp, r_grid, 1.0, compute_derivative=True, loss_type=loss_type
         )
-        # dEnergy_dPr: [N_bins]
+        # dLoss_dPr: [N_bins]
 
-        # Contract over bins: grad = sum_k (dE/dPr[k]) * (dPr[k]/dr)
+        # Contract over bins: grad = sum_k (dLoss/dPr[k]) * (dPr[k]/dr)
         # This is already in full atom space, no scattering needed
-        grad_atom = torch.einsum('mnkd,k->mnd', grad_pr, dEnergy_dPr)
+        grad_atom = torch.einsum('mnkd,k->mnd', grad_pr, dLoss_dPr)
 
         # Apply gradient scaling if scaler is set
         if self.gradient_scaler is not None:
             grad_atom = self.gradient_scaler.apply(grad_atom, coords, feats, step, progress)
 
-        # Normalize gradient (same pattern as CVs)
+        # Batch-global max-normalisation (largest per-atom norm across all samples in batch)
         grad_norms = grad_atom.norm(dim=-1, keepdim=True)
         max_norm = grad_norms.max()
-        if max_norm > 1e-8:
+        from boltz.model.potentials.collective_variables import _cv_normalize
+        if max_norm > 1e-8 and _cv_normalize():
             grad_atom = grad_atom / max_norm
+
+        # Scale normalised gradient by strength k (matching Table 1 & ChemicalShiftPotential)
+        grad_atom = k * grad_atom
 
         return grad_atom
 
@@ -2878,6 +2883,8 @@ def get_potentials(steering_args, boltz2=False, feats=None, debug=False):
                 except Exception as e:
                     warnings.warn(f"Failed to resolve region specs for steering {cv_type}: {e}")
 
+            if steer_config.get("pca_file"):
+                cv_kwargs["pca_file"] = steer_config["pca_file"]
             # Handle max_hops and decay for enhanced CVs
             if steer_config.get("max_hops") is not None:
                 cv_kwargs["max_hops"] = steer_config["max_hops"]
@@ -2963,6 +2970,8 @@ def get_potentials(steering_args, boltz2=False, feats=None, debug=False):
                 except Exception as e:
                     warnings.warn(f"Failed to resolve atom specs for explore {cv_type}: {e}")
 
+            if bias_config.get("pca_file"):
+                cv_kwargs["pca_file"] = bias_config["pca_file"]
             # Handle max_hops and decay for enhanced CVs
             if bias_config.get("max_hops") is not None:
                 cv_kwargs["max_hops"] = bias_config["max_hops"]
@@ -3417,6 +3426,10 @@ def get_potentials(steering_args, boltz2=False, feats=None, debug=False):
                     "warmup": cs_config.get("warmup", 0.0),
                     "cutoff": cs_config.get("cutoff", 0.9),
                     "bias_tempering": cs_config.get("bias_clip"),
+                    "ensemble": cs_config.get("ensemble", True),
+                    "auto_offset": cs_config.get("auto_offset", True),
+                    "ca_dss_offset": cs_config.get("ca_dss_offset", 0.0),
+                    "cb_dss_offset": cs_config.get("cb_dss_offset", 0.0),
                 }
             )
 

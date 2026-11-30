@@ -13,7 +13,7 @@ metadiffusion:
   - saxs:
       pr_file: SASDWJ4.out
       loss_type: cramer
-      strength: 8.0
+      strength: 1.0  # Scales max per-atom step in Å (1.0 matches the original preprint step)
       bins: 32
       guidance_interval: 1
       cutoff: 0.8

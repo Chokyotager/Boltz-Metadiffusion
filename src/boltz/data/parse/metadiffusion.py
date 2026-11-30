@@ -372,6 +372,7 @@ class ExploreConfig:
     # Per-potential bias tempering: max per-atom displacement from this potential (Å)
     # None means no tempering for this potential
     bias_tempering: Optional[float] = None
+    pca_file: Optional[str] = None  # Path to .npz file for pca_projection CV
 
 
 @dataclass
@@ -428,6 +429,7 @@ class SteeringConfig:
     # Per-potential bias tempering: max per-atom displacement from this potential (Å)
     # None means no tempering for this potential
     bias_tempering: Optional[float] = None
+    pca_file: Optional[str] = None  # Path to .npz file for pca_projection CV
 
 
 @dataclass
@@ -494,6 +496,8 @@ class ChemicalShiftConfig:
 
     # Per-potential bias tempering: max per-atom displacement from this potential (Å)
     bias_tempering: Optional[float] = None
+    # Replica-averaged chemical-shift restraint (default: True; False = per-structure)
+    ensemble: bool = True
 
 
 @dataclass
@@ -521,10 +525,10 @@ class MetadiffusionConfig:
     noise_scale: Optional[float] = None
 
     # Guidance mode: controls when guidance is applied during diffusion
-    # - "combine" (default): compute both pre and post gradients, add displacement vectors, apply to x_0
-    # - "post": apply guidance to x_0 prediction AFTER denoising only
+    # - "post" (default): apply guidance to x_0 prediction AFTER denoising only
+    # - "combine": compute both pre and post gradients, add displacement vectors, apply to x_0
     # - "pre": apply guidance to noisy coords BEFORE denoising only
-    guidance_mode: str = "combine"
+    guidance_mode: str = "post"
 
 
 # Backward compatibility alias
@@ -547,6 +551,7 @@ VALID_CVS = {
     "pair_rmsd",        # Pairwise RMSD between samples (for diversity)
     #"pair_rmsd_norm_rg", # Pairwise RMSD normalized by Rg (size-invariant diversity)
     "pair_rmsd_grouped", # Pairwise RMSD with separate align/RMSD groups
+    "pca_projection",    # Projection onto a linear mode (e.g. MD principal component)
     "sasa",             # Solvent accessible surface area
     # Content
     "helix_content",    # Helix content fraction
@@ -775,6 +780,54 @@ def parse_projection_config(config: Union[Dict[str, Any], List[Dict[str, Any]]])
 # Valid modifier orders
 VALID_MODIFIER_ORDERS = {"scale_first", "project_first"}
 
+# Known YAML keys per metadiffusion block (used to warn on typos / unsupported keys)
+_VALID_SAXS_KEYS = {
+    "pr_file", "loss_type", "strength", "guidance_interval", "warmup", "cutoff",
+    "sigma_bin", "units", "bins", "bins_range", "w2_epsilon", "w2_num_iter",
+    "rg_scale", "use_rep_atoms", "scaling", "projection", "modifier_order", "bias_clip",
+}
+_VALID_OPT_KEYS = {
+    "collective_variable", "strength", "guidance_interval", "warmup", "cutoff",
+    "log_gradient", "groups", "rmsd_groups", "region1", "region2", "region3", "region4",
+    "atom1", "atom2", "atom3", "atom4", "reference_structure", "contact_cutoff",
+    "selection", "probe_radius", "sasa_method", "scaling", "projection",
+    "modifier_order", "bias_clip",
+}
+_VALID_EXPLORE_KEYS = {
+    "type", "explore_type", "collective_variable", "collective_variables", "name",
+    "groups", "warmup", "cutoff", "strength", "sigma", "well_tempered", "bias_factor",
+    "hill_interval", "kT", "hill_height", "max_hills", "guidance_interval",
+    "target_rmsd", "reference_structure", "contact_cutoff",
+    "region1", "region2", "region3", "region4", "atom1", "atom2", "atom3", "atom4",
+    "selection", "probe_radius", "sasa_method", "scaling", "projection",
+    "modifier_order", "bias_clip", "pca_file",
+}
+_VALID_STEER_KEYS = {
+    "collective_variable", "target", "target_from_saxs", "auto_rg_scale", "strength",
+    "guidance_interval", "warmup", "cutoff", "gaussian_noise_scale", "ensemble",
+    "groups", "reference_structure", "contact_cutoff",
+    "region1", "region2", "region3", "region4", "atom1", "atom2", "atom3", "atom4",
+    "probe_radius", "sasa_method", "scaling", "projection", "modifier_order",
+    "bias_clip", "pca_file",
+}
+_VALID_CHEMICAL_SHIFT_KEYS = {
+    "ca_shifts", "cb_shifts", "auto_offset", "ca_dss_offset", "cb_dss_offset",
+    "strength", "loss_type", "guidance_interval", "warmup", "cutoff",
+    "scaling", "projection", "modifier_order", "bias_clip", "ensemble",
+}
+
+
+def _warn_unknown_keys(config: Dict[str, Any], valid_keys: set, section: str) -> None:
+    """Emit a UserWarning if a metadiffusion YAML block contains unknown keys."""
+    unknown = sorted(set(config.keys()) - valid_keys)
+    if unknown:
+        warnings.warn(
+            f"Unknown key(s) in metadiffusion '{section}' config will be ignored: {unknown}. "
+            f"Valid keys: {sorted(valid_keys)}",
+            UserWarning,
+            stacklevel=3,
+        )
+
 
 def parse_saxs_config(config: Dict[str, Any]) -> SAXSConfig:
     """Parse SAXS configuration from YAML dict."""
@@ -782,6 +835,7 @@ def parse_saxs_config(config: Dict[str, Any]) -> SAXSConfig:
         raise ValueError(
             "The 'guidance_weight' parameter is deprecated. Use 'strength' instead."
         )
+    _warn_unknown_keys(config, _VALID_SAXS_KEYS, "saxs")
 
     if "pr_file" not in config:
         raise ValueError("SAXS config requires 'pr_file' field")
@@ -884,6 +938,7 @@ def parse_opt_config(config: Dict[str, Any]) -> OptConfig:
         raise ValueError(
             "The 'guidance_weight' parameter is deprecated. Use 'strength' instead."
         )
+    _warn_unknown_keys(config, _VALID_OPT_KEYS, "opt")
 
     # Warn if both region and atom specified
     _warn_region_atom_conflict(config, "opt config")
@@ -983,6 +1038,7 @@ def parse_explore_config(config: Dict[str, Any]) -> ExploreConfig:
         raise ValueError(
             "The 'guidance_weight' parameter is deprecated. Use 'strength' instead."
         )
+    _warn_unknown_keys(config, _VALID_EXPLORE_KEYS, "explore")
 
     # Warn if both region and atom specified
     _warn_region_atom_conflict(config, "explore config")
@@ -1053,6 +1109,7 @@ def parse_explore_config(config: Dict[str, Any]) -> ExploreConfig:
         bias_tempering = float(val) if val is not None else None
 
     return ExploreConfig(
+        pca_file=config.get("pca_file"),
         explore_type=explore_type,
         collective_variable=collective_variable,
         collective_variables=collective_variables,
@@ -1098,6 +1155,7 @@ def parse_steering_config(config: Dict[str, Any]) -> SteeringConfig:
         raise ValueError(
             "The 'guidance_weight' parameter is deprecated. Use 'strength' instead."
         )
+    _warn_unknown_keys(config, _VALID_STEER_KEYS, "steer")
 
     # Warn if both region and atom specified
     _warn_region_atom_conflict(config, "steering config")
@@ -1155,6 +1213,7 @@ def parse_steering_config(config: Dict[str, Any]) -> SteeringConfig:
         bias_tempering = float(val) if val is not None else None
 
     return SteeringConfig(
+        pca_file=config.get("pca_file"),
         collective_variable=cv,
         target=_to_float(target) if target is not None else None,
         target_from_saxs=target_from_saxs,
@@ -1211,6 +1270,7 @@ def parse_chemical_shift_config(config: Dict[str, Any], yaml_dir: Optional[Path]
         raise ValueError(
             "The 'guidance_weight' parameter is deprecated. Use 'strength' instead."
         )
+    _warn_unknown_keys(config, _VALID_CHEMICAL_SHIFT_KEYS, "chemical_shift")
 
     # Validate loss_type
     loss_type = config.get("loss_type", "chi").lower()
@@ -1284,6 +1344,7 @@ def parse_chemical_shift_config(config: Dict[str, Any], yaml_dir: Optional[Path]
         projection=projection,
         modifier_order=modifier_order,
         bias_tempering=bias_tempering,
+        ensemble=bool(config.get("ensemble", True)),
     )
 
 
@@ -1624,6 +1685,10 @@ def chemical_shift_config_to_dict(cs: ChemicalShiftConfig) -> Dict[str, Any]:
         "guidance_interval": cs.guidance_interval,
         "warmup": cs.warmup,
         "cutoff": cs.cutoff,
+        "auto_offset": cs.auto_offset,
+        "ca_dss_offset": cs.ca_dss_offset,
+        "cb_dss_offset": cs.cb_dss_offset,
+        "ensemble": cs.ensemble,
     }
     # Shift files (only CA and CB supported)
     if cs.ca_shifts:
@@ -1743,6 +1808,8 @@ def metadiffusion_config_to_dict(config: MetadiffusionConfig) -> Dict[str, Any]:
             explore_dict["modifier_order"] = e.modifier_order
         if e.bias_tempering is not None:
             explore_dict["bias_clip"] = e.bias_tempering
+        if e.pca_file:
+            explore_dict["pca_file"] = e.pca_file
         explore_list.append(explore_dict)
     result["explore"] = explore_list
 
@@ -1775,6 +1842,8 @@ def metadiffusion_config_to_dict(config: MetadiffusionConfig) -> Dict[str, Any]:
             steering_dict["modifier_order"] = s.modifier_order
         if s.bias_tempering is not None:
             steering_dict["bias_clip"] = s.bias_tempering
+        if s.pca_file:
+            steering_dict["pca_file"] = s.pca_file
         steering_list.append(steering_dict)
     result["steering"] = steering_list
 
@@ -1796,7 +1865,6 @@ def metadiffusion_config_to_dict(config: MetadiffusionConfig) -> Dict[str, Any]:
         result["noise_scale"] = config.noise_scale
 
     # Add guidance_mode (controls pre/post/combine guidance application)
-    if config.guidance_mode != "combine":
-        result["guidance_mode"] = config.guidance_mode
+    result["guidance_mode"] = config.guidance_mode
 
     return result

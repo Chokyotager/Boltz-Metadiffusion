@@ -6,8 +6,21 @@ for use with metadynamics biasing during diffusion.
 """
 
 import math
+import os
 import torch
 from typing import Optional, Tuple, Callable, Dict, List, Set
+
+
+def _cv_normalize() -> bool:
+    """Gradient normalisation mode: METADIFF_GRAD_NORM in {max (default), none, sigma}.
+
+    'max' divides each CV gradient by its largest per-atom norm across the batch
+    (batch-global max-normalisation, so all samples share one scale factor and
+    strength k sets the maximum per-atom displacement in Å). 'none' and 'sigma'
+    return the raw analytical CV gradient; the sigma-dependent rescaling for
+    'sigma' is applied in diffusionv2.sample().
+    """
+    return os.environ.get("METADIFF_GRAD_NORM", "max") == "max"
 
 
 # =============================================================================
@@ -745,7 +758,7 @@ def angle_region_cv(
     # Normalize gradient so max magnitude is 1
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return theta, gradient
@@ -864,7 +877,7 @@ def dihedral_region_cv(
     # Normalize gradient so max magnitude is 1
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return phi, gradient
@@ -928,7 +941,7 @@ def distance_region_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return distance, gradient
@@ -1009,7 +1022,7 @@ def min_distance_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return min_dist, gradient
@@ -1083,7 +1096,7 @@ def radius_of_gyration_cv(
         # Normalize gradient for effective steering
         grad_norms = gradient.norm(dim=-1, keepdim=True)
         max_norm = grad_norms.max()
-        if max_norm > 1e-8:
+        if max_norm > 1e-8 and _cv_normalize():
             gradient = gradient / max_norm
 
         if torch.isnan(gradient).any() or torch.isinf(gradient).any():
@@ -1139,7 +1152,7 @@ def distance_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return dist, gradient
@@ -1251,7 +1264,7 @@ def asphericity_cv(
         # This prevents gradient explosion and makes strength parameter meaningful
         grad_norms = gradient.norm(dim=-1, keepdim=True)  # [mult, n_atoms, 1]
         max_norm = grad_norms.max()
-        if max_norm > 1e-8:
+        if max_norm > 1e-8 and _cv_normalize():
             gradient = gradient / max_norm  # Now max gradient magnitude is 1.0
 
         # Check for NaN/Inf and replace with zeros (robustness)
@@ -1373,7 +1386,7 @@ def rmsd_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return rmsd, gradient
@@ -1449,6 +1462,63 @@ def _kabsch_rmsd(P: torch.Tensor, Q: torch.Tensor, mask: torch.Tensor) -> Tuple[
 
 
 def pair_rmsd_cv(
+    coords: torch.Tensor,
+    feats: dict,
+    atom_mask: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Mean pairwise Kabsch-aligned RMSD of each sample to all other samples, and its gradient.
+
+    Vectorised (batched SVD over all i<j pairs); mathematically identical to the original
+    double loop (kept as _pair_rmsd_cv_loop for reference).
+    """
+    multiplicity, n_atoms, _ = coords.shape
+    device = coords.device
+    dtype = coords.dtype
+    if atom_mask is None:
+        atom_mask = feats.get('atom_pad_mask', torch.ones(1, n_atoms, dtype=torch.bool, device=device))
+    atom_mask = atom_mask.to(device)
+    while atom_mask.dim() > 1:
+        atom_mask = atom_mask[0]
+    if multiplicity < 2:
+        return (torch.zeros(multiplicity, device=device, dtype=dtype),
+                torch.zeros(multiplicity, n_atoms, 3, device=device, dtype=dtype))
+    m3 = atom_mask.unsqueeze(-1).to(dtype)  # [N,1]
+    n_valid = atom_mask.sum().to(dtype)
+    com = (coords * m3).sum(1, keepdim=True) / n_valid
+    C = (coords - com) * m3  # [M,N,3] centred, masked
+    ii, jj = torch.triu_indices(multiplicity, multiplicity, offset=1, device=device)
+    P = C[ii]; Q = C[jj]  # [K,N,3]
+    H = P.transpose(1, 2) @ Q  # [K,3,3]
+    U, S, Vh = torch.linalg.svd(H)
+    R = U @ Vh
+    det = torch.det(R)
+    U = torch.where((det < 0).view(-1, 1, 1),
+                    torch.cat([U[:, :, :2], -U[:, :, 2:]], dim=2), U)
+    R = U @ Vh
+    diff = P @ R - Q  # [K,N,3]
+    rmsd = torch.sqrt((diff ** 2).sum((1, 2)) / n_valid + 1e-8)  # [K]
+    pair = torch.zeros(multiplicity, multiplicity, device=device, dtype=dtype)
+    pair[ii, jj] = rmsd
+    pair[jj, ii] = rmsd
+    mean_pair_rmsd = pair.sum(1) / (multiplicity - 1)
+    ok = (rmsd > 1e-8).to(dtype).view(-1, 1, 1)
+    g_aligned = diff / (rmsd.view(-1, 1, 1) * n_valid) * ok
+    gi = g_aligned @ R.transpose(1, 2)  # gradient for i (was rotated), back in i's frame
+    gj = -g_aligned  # gradient for j (reference frame)
+    gradient = torch.zeros(multiplicity, n_atoms, 3, device=device, dtype=dtype)
+    gradient.index_add_(0, ii, gi)
+    gradient.index_add_(0, jj, gj)
+    gradient = gradient / (multiplicity - 1)
+    gradient = gradient * m3.unsqueeze(0)
+    grad_norms = gradient.norm(dim=-1, keepdim=True)
+    max_norm = grad_norms.max()
+    if max_norm > 1e-8 and _cv_normalize():
+        gradient = gradient / max_norm
+    return mean_pair_rmsd, gradient
+
+
+def _pair_rmsd_cv_loop(
     coords: torch.Tensor,
     feats: dict,
     atom_mask: Optional[torch.Tensor] = None,
@@ -1550,7 +1620,7 @@ def pair_rmsd_cv(
     # This prevents the gradient from overwhelming the diffusion process
     grad_norms = gradient.norm(dim=-1, keepdim=True)  # [mult, n_atoms, 1]
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm  # Now max gradient magnitude is 1.0
 
     return mean_pair_rmsd, gradient
@@ -1692,7 +1762,7 @@ def pair_rmsd_norm_rg_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return mean_pair_rmsd, gradient
@@ -1811,7 +1881,7 @@ def rmsf_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return mean_rmsf_per_sample, gradient
@@ -1941,7 +2011,7 @@ def pair_rmsd_grouped_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return mean_pair_rmsd, gradient
@@ -2050,7 +2120,7 @@ def native_contacts_cv(
     # Normalize gradient (CRITICAL for effective steering)
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return Q.detach(), gradient.detach()
@@ -2127,7 +2197,7 @@ def coordination_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return coord_num, gradient
@@ -2185,7 +2255,7 @@ def inter_chain_cv(
         # Normalize gradient for effective steering
         grad_norms = gradient.norm(dim=-1, keepdim=True)
         max_norm = grad_norms.max()
-        if max_norm > 1e-8:
+        if max_norm > 1e-8 and _cv_normalize():
             gradient = gradient / max_norm
 
         if torch.isnan(gradient).any() or torch.isinf(gradient).any():
@@ -2267,7 +2337,7 @@ def max_diameter_cv(
         # Normalize gradient for effective steering
         grad_norms = gradient.norm(dim=-1, keepdim=True)
         max_norm = grad_norms.max()
-        if max_norm > 1e-8:
+        if max_norm > 1e-8 and _cv_normalize():
             gradient = gradient / max_norm
 
         if torch.isnan(gradient).any() or torch.isinf(gradient).any():
@@ -2349,7 +2419,7 @@ def angle_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return theta, gradient
@@ -2437,7 +2507,7 @@ def angle_enhanced_cv(
     # Re-normalize
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return theta, gradient
@@ -2516,7 +2586,7 @@ def dihedral_cv(
         # Normalize gradient
         grad_norms = gradient.norm(dim=-1, keepdim=True)
         max_norm = grad_norms.max()
-        if max_norm > 1e-8:
+        if max_norm > 1e-8 and _cv_normalize():
             gradient = gradient / max_norm
 
         if torch.isnan(gradient).any() or torch.isinf(gradient).any():
@@ -2603,7 +2673,7 @@ def dihedral_enhanced_cv(
     # Re-normalize
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return phi, gradient
@@ -2705,7 +2775,7 @@ def hbond_count_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return hbond_count, gradient
@@ -2779,7 +2849,7 @@ def salt_bridges_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return count, gradient
@@ -2867,7 +2937,7 @@ def contact_order_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return contact_order, gradient
@@ -2937,7 +3007,7 @@ def local_contacts_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return count, gradient
@@ -3249,7 +3319,7 @@ def sasa_cv(
     # Normalize gradient (standard for CVs in this codebase)
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     # Handle NaN/Inf (shouldn't happen but safety check)
@@ -3356,7 +3426,7 @@ def hinge_angle_cv(
         # Normalize gradient for effective steering
         grad_norms = gradient.norm(dim=-1, keepdim=True)
         max_norm = grad_norms.max()
-        if max_norm > 1e-8:
+        if max_norm > 1e-8 and _cv_normalize():
             gradient = gradient / max_norm
 
         if torch.isnan(gradient).any() or torch.isinf(gradient).any():
@@ -3481,7 +3551,7 @@ def alpharmsd_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return total_score, gradient
@@ -3567,7 +3637,7 @@ def antibetarmsd_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return total_score, gradient
@@ -3675,7 +3745,7 @@ def acylindricity_cv(
         # Normalize gradient to have unit max norm
         grad_norms = gradient.norm(dim=-1, keepdim=True)
         max_norm = grad_norms.max()
-        if max_norm > 1e-8:
+        if max_norm > 1e-8 and _cv_normalize():
             gradient = gradient / max_norm
 
         # Check for NaN/Inf and replace with zeros
@@ -3759,7 +3829,7 @@ def shape_gyration_cv(
         # Normalize gradient
         grad_norms = gradient.norm(dim=-1, keepdim=True)
         max_norm = grad_norms.max()
-        if max_norm > 1e-8:
+        if max_norm > 1e-8 and _cv_normalize():
             gradient = gradient / max_norm
 
         if torch.isnan(gradient).any() or torch.isinf(gradient).any():
@@ -3854,7 +3924,7 @@ def helix_content_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return helix_content, gradient
@@ -3940,7 +4010,7 @@ def sheet_content_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return sheet_content, gradient
@@ -4001,16 +4071,69 @@ def dipole_moment_cv(
     # Normalize gradient
     grad_norms = gradient.norm(dim=-1, keepdim=True)
     max_norm = grad_norms.max()
-    if max_norm > 1e-8:
+    if max_norm > 1e-8 and _cv_normalize():
         gradient = gradient / max_norm
 
     return dipole_mag, gradient
 
 
 # CV Registry
+
+def pca_projection_cv(
+    coords: torch.Tensor,
+    feats: dict,
+    atom_mask: Optional[torch.Tensor] = None,
+    pca_file: Optional[str] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Projection of the Kabsch-aligned selected atoms onto a linear mode (e.g. an MD principal component).
+
+    pca_file: .npz with 'mean' [M,3] (reference/mean structure of the M selected atoms, in A) and
+    'mode' [M,3] (unit-norm mode vector). CV = sum((R(x - c) - mean_c) * mode). The optimal rotation
+    is treated as constant when differentiating (standard approximation for PCA-type CVs).
+    """
+    import numpy as _np
+    multiplicity, n_atoms, _ = coords.shape
+    device, dtype = coords.device, coords.dtype
+    m = None
+    if atom_mask is not None:
+        m = atom_mask.to(device).bool()
+        while m.dim() > 1:
+            m = m[0]
+    if m is None or m.sum() == 0 or m.shape[0] != n_atoms:
+        # fall back to representative atoms (CA for protein residues), in token order
+        t2r = feats.get('token_to_rep_atom')
+        rep = t2r[0].argmax(dim=-1)  # [n_tokens] -> atom index
+        valid = t2r[0].sum(dim=-1) > 0
+        m = torch.zeros(n_atoms, dtype=torch.bool, device=device)
+        m[rep[valid]] = True
+    d = _np.load(pca_file)
+    mean = torch.tensor(d['mean'], device=device, dtype=dtype)
+    mode = torch.tensor(d['mode'], device=device, dtype=dtype)
+    idx = torch.where(m)[0]
+    if idx.numel() != mean.shape[0]:
+        raise ValueError(f"pca_projection: selection has {idx.numel()} atoms but mode has {mean.shape[0]}")
+    mean_c = mean - mean.mean(0, keepdim=True)
+    vals = torch.zeros(multiplicity, device=device, dtype=dtype)
+    grad = torch.zeros(multiplicity, n_atoms, 3, device=device, dtype=dtype)
+    for s in range(multiplicity):
+        P = coords[s, idx]
+        Pc = P - P.mean(0, keepdim=True)
+        R = _kabsch_rotation(Pc, mean_c)
+        vals[s] = ((Pc @ R - mean_c) * mode).sum()
+        g = mode @ R.T
+        g = g - g.mean(0, keepdim=True)
+        grad[s, idx] = g
+    grad_norms = grad.norm(dim=-1, keepdim=True)
+    max_norm = grad_norms.max()
+    if max_norm > 1e-8 and _cv_normalize():
+        grad = grad / max_norm
+    return vals, grad
+
+
 CV_REGISTRY = {
     # Structural
     "rg": radius_of_gyration_cv,
+    "pca_projection": pca_projection_cv,
     "distance": distance_cv,
     "distance_region": distance_region_cv,
     "min_distance": min_distance_cv,
@@ -4074,6 +4197,11 @@ def create_cv_function(
     Returns:
         cv_function: Callable (coords, feats, current_step) -> (cv_value, cv_gradient)
     """
+    if cv_type == "pca_projection":
+        atom_mask = kwargs.get('atom_mask', None)
+        pca_file = kwargs.get('pca_file')
+        return lambda coords, feats, step=0: pca_projection_cv(coords, feats, atom_mask, pca_file)
+
     if cv_type == "rg":
         atom_mask = kwargs.get('atom_mask', None)
         return lambda coords, feats, step=0: radius_of_gyration_cv(coords, feats, atom_mask)
